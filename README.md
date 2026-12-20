@@ -13,7 +13,7 @@ The block explorer for Arithmos (chain `7777002`), live at https://explorer.arit
 - Blocks, with the proposer, the block reward at that height, tips and the base fee burned
 - Transactions, with the transaction fee split into the burned base fee and the tip paid to the validator
 - Addresses and their activity
-- System B market tokens, Ledgers and backing positions
+- Market tokens from every version of Markets (V1, V2 and V3), Ledgers and backing positions. Tokens from the retired V1 and V2 factories are marked as retired
 
 Deep links follow EIP-3091: `/tx/<hash>`, `/address/<address>`, `/block/<number>` and `/token/<address>`.
 
@@ -37,6 +37,10 @@ node arithmos-explorer-service.mjs
 | `ARITHMOS_EXPLORER_DATA_DIR` | `./explorer-data` (`/var/lib/arithmos/explorer-index` in Docker) | Where the index is stored. Mount a volume here |
 
 Optional contract overrides: `ARITHMOS_MARKET_TOKEN_FACTORY_ADDRESS`, `ARITHMOS_USER_VAULT_FACTORY_ADDRESS`, `ARITHMOS_BACKING_VAULT_ADDRESS`, `ARITHMOS_TOKEN_INDEX_START_BLOCK`. When these contracts change, token data from the previous contracts is dropped and indexed again; block and transaction statistics are kept.
+
+Retired market-token factories: on mainnet the V1 (`0xDf22Bc6D7CDcCB546A67855DbCDc5c38Ea328202`) and V2 (`0x1568A6b89559f6a6D761Fa4ebf8a26cccb218773`) factories are read too, so token and volume totals cover every version. Their transfers from before the index start are filled in from block 0 a few log ranges at a time. Set `ARITHMOS_LEGACY_MARKET_TOKEN_FACTORIES` to a comma-separated list to change them, or to `none` to turn this off.
+
+`ARITHMOS_NETWORK` selects `mainnet` (default) or `testnet`; the header has a switch between the two explorers.
 
 Health check: `GET /healthz`.
 

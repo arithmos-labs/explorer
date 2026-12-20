@@ -1,3 +1,5 @@
+import { ARITHMOS_NETWORKS, applyNetworkToHtml } from "./arithmos-explorer-network.mjs";
+
 export function getArithmosTransactionAmount(transaction) {
   if (transaction?.rewardPaid !== null && transaction?.rewardPaid !== undefined) {
     try {
@@ -547,7 +549,7 @@ export const ARITHMOS_EXPLORER_HTML = String.raw`<!doctype html>
           const row=document.createElement("tr");
           const nameCell=document.createElement("td");
           nameCell.append(linkButton((token.symbol||"Token")+" · "+short(token.address),token.address,"token"));
-          nameCell.append(el("span",token.name||"","cell-note"));
+          nameCell.append(el("span",(token.name||"")+(token.legacy?" · retired factory":""),"cell-note"));
           row.append(
             nameCell,
             el("td",token.marketId||"—"),
@@ -634,6 +636,7 @@ export const ARITHMOS_EXPLORER_HTML = String.raw`<!doctype html>
         grid.append(detailSection("Contract & index",r=>{
           row(r,"Contract address",t.address||address,"mono");
           row(r,"Market ID",t.marketId||"—");
+          if(t.factory)row(r,"Token factory",t.factory+(t.legacy?" (retired)":""),"mono");
           row(r,"Source chain",chainLabel(t.sourceChainId,t.sourceChainName));
           row(r,"Source token",sourceTokenNode(t.sourceToken,t.sourceTokenUrl,t.nativeSource),"mono");
           row(r,"Decimals",t.decimals??"—");
@@ -801,7 +804,7 @@ export function isExplorerPagePath(url = "/") {
   return pathname === "/" || pathname === "/explorer" || EXPLORER_DEEP_LINK_PATH.test(pathname);
 }
 
-export function serveArithmosExplorer(req, res, { rpcUrl = "/rpc" } = {}) {
+export function serveArithmosExplorer(req, res, { rpcUrl = "/rpc", network = ARITHMOS_NETWORKS.mainnet } = {}) {
   if (req.method !== "GET" || !isExplorerPagePath(req.url)) {
     res.writeHead(404, {
       "cache-control": "no-store",
@@ -832,5 +835,5 @@ export function serveArithmosExplorer(req, res, { rpcUrl = "/rpc" } = {}) {
     '"__ARITHMOS_RPC_URL__"',
     JSON.stringify(rpcUrl),
   );
-  res.end(html);
+  res.end(applyNetworkToHtml(html, network));
 }

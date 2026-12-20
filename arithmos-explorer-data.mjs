@@ -1,7 +1,8 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { explorerNetwork } from "./arithmos-explorer-network.mjs";
 
-const EXPECTED_CHAIN_ID = "0x76aaea";
+const EXPECTED_CHAIN_ID = explorerNetwork().chainIdHex;
 const MAX_BATCH_SIZE = 20;
 const MAX_LOG_BLOCK_SPAN = 4096n;
 // System B (multichain) contracts on Arithmos. System A contracts are not read.
@@ -12,6 +13,14 @@ export const DEFAULT_EXPLORER_CONTRACTS = Object.freeze({
   tokenIndexStartBlock: "214361",
 });
 const MAX_MARKET_TOKENS = 2_000;
+// Retired market-token factories on Arithmos mainnet (V1, then V2). Their tokens and transfers are
+// still indexed so totals cover every version of Markets. Other networks have none.
+const MAINNET_LEGACY_MARKET_TOKEN_FACTORIES = Object.freeze([
+  "0xdf22bc6d7cdccb546a67855dbcdc5c38ea328202",
+  "0x1568a6b89559f6a6d761fa4ebf8a26cccb218773",
+]);
+// Older history is filled in several log ranges per cycle so it catches up quickly.
+const BACKFILL_SPANS_PER_CYCLE = 8;
 const NATIVE_SOURCE_TOKEN = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 // Names and block explorers of the source chains that can be active on Arithmos.
 const SOURCE_CHAINS = {
@@ -147,6 +156,8 @@ function emptyState() {
     tokenIndexFromBlock: null,
     tokenIndexThroughBlock: null,
     marketIdList: [],
+    legacyMarketIdLists: {},
+    backfillNextBlock: null,
     contractsKey: null,
     updatedAt: null,
   };
@@ -160,6 +171,14 @@ function normalizeExplorerContracts(input = {}) {
   }
   if (!/^\d+$/.test(String(merged.tokenIndexStartBlock))) throw new Error("Explorer token index start block must be a block number.");
   merged.tokenIndexStartBlock = String(merged.tokenIndexStartBlock);
+  const legacyInput = merged.legacyMarketTokenFactories ?? (EXPECTED_CHAIN_ID === "0x76aaea" ? MAINNET_LEGACY_MARKET_TOKEN_FACTORIES : []);
+  const legacyList = Array.isArray(legacyInput) ? legacyInput : String(legacyInput).split(",").map((item) => item.trim()).filter(Boolean);
+  if (legacyList.length === 1 && legacyList[0].toLowerCase() === "none") legacyList.length = 0;
+  for (const address of legacyList) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) throw new Error("Explorer legacy market token factories must be contract addresses.");
+  }
+  merged.legacyMarketTokenFactories = [...new Set(legacyList.map((address) => address.toLowerCase()))]
+    .filter((address) => address !== merged.marketTokenFactory);
   return merged;
 }
 
@@ -229,6 +248,7 @@ export function createArithmosExplorerDataService({
 } = {}) {
   const explorerContracts = normalizeExplorerContracts(contracts);
   const MARKET_TOKEN_FACTORY = explorerContracts.marketTokenFactory;
+  const LEGACY_MARKET_TOKEN_FACTORIES = explorerContracts.legacyMarketTokenFactories;
   const USER_VAULT_FACTORY = explorerContracts.userVaultFactory;
   const BACKING_VAULT = explorerContracts.backingVault;
   const TOKEN_INDEX_START_BLOCK = BigInt(explorerContracts.tokenIndexStartBlock);
@@ -357,6 +377,8 @@ export function createArithmosExplorerDataService({
           tokenIndexFromBlock: null,
           tokenIndexThroughBlock: null,
           marketIdList: [],
+          legacyMarketIdLists: {},
+          backfillNextBlock: null,
           contractsKey,
         });
       }
@@ -370,6 +392,9 @@ export function createArithmosExplorerDataService({
         tokenIndexNextBlock: typeof parsed.tokenIndexNextBlock === "string" ? parsed.tokenIndexNextBlock : null,
         tokenIndexFromBlock: typeof parsed.tokenIndexFromBlock === "string" ? parsed.tokenIndexFromBlock : null,
         tokenIndexThroughBlock: typeof parsed.tokenIndexThroughBlock === "string" ? parsed.tokenIndexThroughBlock : null,
+        legacyMarketIdLists: parsed.legacyMarketIdLists && typeof parsed.legacyMarketIdLists === "object" && !Array.isArray(parsed.legacyMarketIdLists)
+          ? parsed.legacyMarketIdLists : {},
+        backfillNextBlock: typeof parsed.backfillNextBlock === "string" ? parsed.backfillNextBlock : null,
       };
     } catch (error) {
       if (error?.code !== "ENOENT") throw error;
@@ -387,38 +412,54 @@ export function createArithmosExplorerDataService({
     if (!force && now() - latestMarketTokensAt < 60_000) return;
     if (marketTokensPromise) return marketTokensPromise;
     marketTokensPromise = (async () => {
-      const count = Number(await callContract(MARKET_TOKEN_FACTORY, SELECTORS.marketCount));
-      if (!Number.isSafeInteger(count) || count < 0 || count > MAX_MARKET_TOKENS) {
-        throw new Error("Market token registry returned an unsupported market count.");
+      // Market IDs are append-only and each maps to one token for good, so only markets added
+      // since the last refresh are read from each factory. The same market ID can exist in more
+      // than one factory version, so tokens are matched per factory.
+      const knownByFactoryId = new Map(state.marketTokens.map((token) => [`${token.factory ?? MARKET_TOKEN_FACTORY}:${token.marketId}`, token.address]));
+      async function readFactory(factory, cachedList) {
+        const rawCount = await callContract(factory, SELECTORS.marketCount);
+        // "0x" means no contract at that address (e.g. the testnet before Markets is deployed): no market tokens yet.
+        const count = rawCount === "0x" ? 0 : Number(rawCount);
+        if (!Number.isSafeInteger(count) || count < 0 || count > MAX_MARKET_TOKENS) {
+          throw new Error("Market token registry returned an unsupported market count.");
+        }
+        const cachedIds = Array.isArray(cachedList) ? cachedList.slice(0, count) : [];
+        const newIds = await rpcBatch(Array.from({ length: count - cachedIds.length }, (_, index) => ({
+          method: "eth_call",
+          params: [{
+            to: factory,
+            data: `${SELECTORS.marketIdAt}${word(cachedIds.length + index)}`,
+          }, "latest"],
+        })));
+        const ids = [...cachedIds, ...newIds.map((id) => id.toLowerCase())];
+        const unresolved = ids.filter((marketId) => !knownByFactoryId.has(`${factory}:${marketId}`));
+        const resolved = await rpcBatch(unresolved.map((marketId) => ({
+          method: "eth_call",
+          params: [{
+            to: factory,
+            data: `${SELECTORS.marketTokenById}${marketId.slice(2).padStart(64, "0")}`,
+          }, "latest"],
+        })));
+        unresolved.forEach((marketId, index) => knownByFactoryId.set(`${factory}:${marketId}`, decodeAddress(resolved[index])));
+        const found = [];
+        for (const marketId of ids) {
+          const address = knownByFactoryId.get(`${factory}:${marketId}`);
+          if (!address || address === ZERO_ADDRESS) continue;
+          found.push({ address, marketId, factory, legacy: factory !== MARKET_TOKEN_FACTORY });
+        }
+        return { ids, found };
       }
 
-      // Market IDs are append-only and each maps to one token for good, so
-      // only markets added since the last refresh are read from the factory.
-      const cachedIds = Array.isArray(state.marketIdList) ? state.marketIdList.slice(0, count) : [];
-      const newIds = await rpcBatch(Array.from({ length: count - cachedIds.length }, (_, index) => ({
-        method: "eth_call",
-        params: [{
-          to: MARKET_TOKEN_FACTORY,
-          data: `${SELECTORS.marketIdAt}${word(cachedIds.length + index)}`,
-        }, "latest"],
-      })));
-      const marketIds = [...cachedIds, ...newIds.map((id) => id.toLowerCase())];
-      const addressByMarketId = new Map(state.marketTokens.map((token) => [token.marketId, token.address]));
-      const unresolved = marketIds.filter((marketId) => !addressByMarketId.has(marketId));
-      const resolved = await rpcBatch(unresolved.map((marketId) => ({
-        method: "eth_call",
-        params: [{
-          to: MARKET_TOKEN_FACTORY,
-          data: `${SELECTORS.marketTokenById}${marketId.slice(2).padStart(64, "0")}`,
-        }, "latest"],
-      })));
-      unresolved.forEach((marketId, index) => addressByMarketId.set(marketId, decodeAddress(resolved[index])));
-      const entries = [];
-      for (const marketId of marketIds) {
-        const address = addressByMarketId.get(marketId);
-        if (!address || address === ZERO_ADDRESS) continue;
-        entries.push({ address, marketId });
+      const current = await readFactory(MARKET_TOKEN_FACTORY, state.marketIdList);
+      const marketIds = current.ids;
+      const entries = [...current.found];
+      const legacyLists = {};
+      for (const factory of LEGACY_MARKET_TOKEN_FACTORIES) {
+        const legacy = await readFactory(factory, state.legacyMarketIdLists?.[factory]);
+        legacyLists[factory] = legacy.ids;
+        entries.push(...legacy.found);
       }
+      state.legacyMarketIdLists = legacyLists;
       state.marketIdList = marketIds;
 
       // Name, symbol, decimals and source are immutable: read them once per token.
@@ -459,8 +500,11 @@ export function createArithmosExplorerDataService({
       }).map((token) => [token.address, token]));
       const tokens = entries.map((entry, index) => ({
         ...(known.get(entry.address) ?? freshTokens.get(entry.address)),
+        factory: entry.factory,
+        legacy: entry.legacy,
         totalSupply: decodeUint(supplies[index]).toString(),
       }));
+
 
       state.marketTokens = tokens;
       state.contractsKey = contractsKey;
@@ -469,10 +513,72 @@ export function createArithmosExplorerDataService({
         state.tokenIndexNextBlock = startBlock.toString();
         state.tokenIndexFromBlock = startBlock.toString();
       }
+      // Tokens from retired factories were minted before this index started: fill in their
+      // older transfers from block 0 up to where the index began.
+      if (
+        tokens.some((token) => token.legacy) && state.backfillNextBlock === null &&
+        state.tokenIndexFromBlock !== null && state.tokenIndexFromBlock !== "0"
+      ) {
+        state.backfillNextBlock = "0";
+      }
       latestMarketTokensAt = now();
       await saveState();
     })().finally(() => { marketTokensPromise = null; });
     return marketTokensPromise;
+  }
+
+  function mergeTransferLogs(transferLogs, tokenAddresses) {
+    const transfersById = new Map(state.tokenTransfers.map((item) => [
+      `${item.transactionHash.toLowerCase()}:${item.logIndex}`,
+      item,
+    ]));
+    for (const log of transferLogs) {
+      if (
+        !log || typeof log.transactionHash !== "string" ||
+        !/^0x[0-9a-f]{64}$/i.test(log.transactionHash) ||
+        !Array.isArray(log.topics) || log.topics.length < 3 ||
+        log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC
+      ) continue;
+      const tokenAddress = String(log.address || "").toLowerCase();
+      if (!tokenAddresses.includes(tokenAddress)) continue;
+      const item = {
+        tokenAddress,
+        transactionHash: log.transactionHash.toLowerCase(),
+        blockNumber: BigInt(log.blockNumber).toString(),
+        logIndex: BigInt(log.logIndex).toString(),
+        from: decodeTopicAddress(log.topics[1]),
+        to: decodeTopicAddress(log.topics[2]),
+        value: decodeUint(log.data).toString(),
+      };
+      transfersById.set(`${item.transactionHash}:${item.logIndex}`, item);
+    }
+    state.tokenTransfers = [...transfersById.values()]
+      .sort((a, b) => BigInt(a.blockNumber) > BigInt(b.blockNumber) ? -1 : 1)
+      .slice(0, MAX_TOKEN_TRANSFERS);
+  }
+
+  /** Fills token transfers older than the forward index (retired-factory tokens), a few ranges per call. */
+  async function backfillTokenEvents() {
+    if (state.backfillNextBlock === null || state.tokenIndexFromBlock === null) return;
+    const until = BigInt(state.tokenIndexFromBlock);
+    const tokenAddresses = state.marketTokens.map((token) => token.address);
+    let next = BigInt(state.backfillNextBlock);
+    for (let span = 0; span < BACKFILL_SPANS_PER_CYCLE && next < until; span += 1) {
+      const end = next + MAX_LOG_BLOCK_SPAN - 1n < until ? next + MAX_LOG_BLOCK_SPAN - 1n : until - 1n;
+      const logs = tokenAddresses.length
+        ? await rpc("eth_getLogs", [{ fromBlock: hexQuantity(next), toBlock: hexQuantity(end), topics: [TRANSFER_TOPIC], address: tokenAddresses }])
+        : [];
+      if (!Array.isArray(logs)) throw new Error("RPC returned an invalid token event result.");
+      mergeTransferLogs(logs, tokenAddresses);
+      next = end + 1n;
+      state.backfillNextBlock = next.toString();
+    }
+    if (next >= until) {
+      state.tokenIndexFromBlock = "0";
+      state.backfillNextBlock = null;
+      logger.info?.("Explorer filled older market token transfers from block 0.");
+    }
+    await saveState();
   }
 
   async function indexTokenEvents() {
@@ -503,34 +609,7 @@ export function createArithmosExplorerDataService({
       if (!Array.isArray(transferLogs) || !Array.isArray(backingLogs)) {
         throw new Error("RPC returned an invalid token event result.");
       }
-      const transfersById = new Map(state.tokenTransfers.map((item) => [
-        `${item.transactionHash.toLowerCase()}:${item.logIndex}`,
-        item,
-      ]));
-      for (const log of transferLogs) {
-        if (
-          !log || typeof log.transactionHash !== "string" ||
-          !/^0x[0-9a-f]{64}$/i.test(log.transactionHash) ||
-          !Array.isArray(log.topics) || log.topics.length < 3 ||
-          log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC
-        ) continue;
-        const tokenAddress = String(log.address || "").toLowerCase();
-        if (!tokenAddresses.includes(tokenAddress)) continue;
-        const value = decodeUint(log.data).toString();
-        const item = {
-          tokenAddress,
-          transactionHash: log.transactionHash.toLowerCase(),
-          blockNumber: BigInt(log.blockNumber).toString(),
-          logIndex: BigInt(log.logIndex).toString(),
-          from: decodeTopicAddress(log.topics[1]),
-          to: decodeTopicAddress(log.topics[2]),
-          value,
-        };
-        transfersById.set(`${item.transactionHash}:${item.logIndex}`, item);
-      }
-      state.tokenTransfers = [...transfersById.values()]
-        .sort((a, b) => BigInt(a.blockNumber) > BigInt(b.blockNumber) ? -1 : 1)
-        .slice(0, MAX_TOKEN_TRANSFERS);
+      mergeTransferLogs(transferLogs, tokenAddresses);
 
       const positionsById = new Map(state.backingPositionEvents.map((item) => [
         item.positionId.toLowerCase(),
@@ -1012,6 +1091,13 @@ export function createArithmosExplorerDataService({
         const message = error instanceof Error ? error.message : "Token event indexing failed.";
         if (!lastError) lastError = message;
         logger.warn?.(`Explorer token event indexing failed: ${message}`);
+      }
+      try {
+        await backfillTokenEvents();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Older token event indexing failed.";
+        if (!lastError) lastError = message;
+        logger.warn?.(`Explorer older token event indexing failed: ${message}`);
       }
     })().finally(() => { cyclePromise = null; });
     return cyclePromise;

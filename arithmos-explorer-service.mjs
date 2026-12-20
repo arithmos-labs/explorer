@@ -1,13 +1,15 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { serveArithmosExplorerApi } from "./arithmos-explorer-api.mjs";
+import { explorerNetwork } from "./arithmos-explorer-network.mjs";
 import { serveArithmosExplorer } from "./arithmos-explorer.mjs";
 import { createArithmosExplorerDataService } from "./arithmos-explorer-data.mjs";
 import { prepareExplorerStorage } from "./arithmos-explorer-storage.mjs";
 
 const host = process.env.HOST?.trim() || "0.0.0.0";
 const port = Number(process.env.PORT || 8080);
-const rpcUrl = process.env.ARITHMOS_RPC_URL?.trim() || "https://rpc.arithmos.fun";
+const network = explorerNetwork();
+const rpcUrl = process.env.ARITHMOS_RPC_URL?.trim() || network.rpcUrl;
 const rpcKey = process.env.ARITHMOS_RPC_KEY?.trim() || "";
 const dataDir = process.env.ARITHMOS_EXPLORER_DATA_DIR?.trim() || "./explorer-data";
 const logo = await readFile(new URL("./arithmos-logo.png", import.meta.url));
@@ -25,6 +27,8 @@ const explorerData = createArithmosExplorerDataService({
     userVaultFactory: process.env.ARITHMOS_USER_VAULT_FACTORY_ADDRESS?.trim(),
     backingVault: process.env.ARITHMOS_BACKING_VAULT_ADDRESS?.trim(),
     tokenIndexStartBlock: process.env.ARITHMOS_TOKEN_INDEX_START_BLOCK?.trim(),
+    // Comma-separated retired factories, or "none". Mainnet defaults to the V1 and V2 factories.
+    legacyMarketTokenFactories: process.env.ARITHMOS_LEGACY_MARKET_TOKEN_FACTORIES?.trim(),
   },
 });
 
@@ -47,8 +51,8 @@ const server = createServer(async (req, res) => {
     });
     res.end(JSON.stringify({
       status: "ok",
-      network: "Arithmos Mainnet Explorer",
-      chainId: "7777002",
+      network: `Arithmos ${network.name} Explorer`,
+      chainId: String(network.chainId),
       blockNumber: explorerData.getDashboard().latestBlock,
     }));
     return;
@@ -72,7 +76,7 @@ const server = createServer(async (req, res) => {
     res.end(logo);
     return;
   }
-  serveArithmosExplorer(req, res, { rpcUrl });
+  serveArithmosExplorer(req, res, { rpcUrl, network });
 });
 
 server.once("error", (error) => {
